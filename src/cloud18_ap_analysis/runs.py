@@ -10,6 +10,7 @@ from .intervals import IMPORTANT_TIME_RANGES
 
 DATA_ROOT = Path(r"C:\Users\c7441399\Documents\CLOUD18\AP_run")
 LTOF_PROCESSED_PATH = DATA_ROOT / "LTOF_UFRA/LToF_UFRA_CLOUD18_ParameterizationRun_220925to131025_06112026.csv"
+LTOF_SA_PATH = LTOF_PROCESSED_PATH.with_name("cloud18_LTOF_SA_parametrisation_preliminary_10022026.txt")
 
 # Selection preferences apply only when a neutral compound has multiple channels.
 # Override per run below when the instrument's reagent ion changes.
@@ -22,14 +23,14 @@ RUNS = {
         "folder": '-50C',
         # Available high-resolution export is V2; low-resolution remains V4.
         "high_res_trace_paths": [
-            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V2_high_res_part1.csv",
-            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V2_high_res_part2.csv",
-            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V2_high_res_part3.csv",
+            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V5_high_res_part1.csv",
+            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V5_high_res_part2.csv",
+            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V5_high_res_part3.csv",
         ],
         "low_res_trace_paths": [
-            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V4_low_res_part1.csv",
-            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V4_low_res_part2.csv",
-            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V4_low_res_part3.csv",
+            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V5_low_res_part1.csv",
+            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V5_low_res_part2.csv",
+            DATA_ROOT / "-50C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-50C_V5_low_res_part3.csv",
         ],
         "temperature_path": DATA_ROOT / "-50C/results/temp_dew_frost_-50C.csv",
         # Empty means select a unique match; otherwise require an explicit channel.
@@ -44,10 +45,10 @@ RUNS = {
         "temperature_c": -25.0,
         "folder": '-25C',
         "high_res_trace_paths": [
-            DATA_ROOT / "-25C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-25C_V1_high_res.csv",
+            DATA_ROOT / "-25C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-25C_V1_high_res_part1.csv",
         ],
         "low_res_trace_paths": [
-            DATA_ROOT / "-25C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-25C_V1.csv",
+            DATA_ROOT / "-25C/results/ptr3traces_UIBK_oVOCs_AP_run_CLOUD18_inletLossCorr_T-25C_V1_low_res_part1.csv",
         ],
         "temperature_path": DATA_ROOT / "-25C/results/temp_dew_frost_-25C.csv",
         "ozone_path": DATA_ROOT / "-25C/results/O3_-25C.csv",
@@ -93,6 +94,8 @@ for _run in RUNS.values():
     _run["trace_paths"] = _run["low_res_trace_paths"]
 
 SHARED_PATHS = {
+    "so2_path": DATA_ROOT / "SO2/SO2.csv",
+    "so2_mfcs_path": DATA_ROOT / "SO2/SO2_MFCs.csv",
     "horus_path": DATA_ROOT / "HORUS/HORUS_MPIC_HOxROx_CLOUD18_ALL_SLIM_V2.txt",
     "fan_speed_path": DATA_ROOT / "fan_speed.csv",
     "stages_path": DATA_ROOT / "CLOUD_log_stages/stages.txt",
@@ -113,11 +116,15 @@ def source_specs(run_id):
                             units={"HO2_ppt": "pptv", "OH_ppt": "pptv", "RO2_crosstalk_ppt": "pptv",
                                    "OH_det_lim_ppt": "pptv", "OH_close_under_LOD": "flag"}),
         "vocus": SourceSpec([SHARED_PATHS["ap_path"]], "ap", default_unit="ppbv"),
+        "so2": SourceSpec([SHARED_PATHS["so2_path"]], "paired",
+                          units={"SO2_pptv_CU_CIMS": "pptv", "so2_measured": "ppbv"}),
+        "so2_mfcs": SourceSpec([SHARED_PATHS["so2_mfcs_path"]], "so2_mfcs",
+                               default_unit="mlpm"),
         "fan": SourceSpec([SHARED_PATHS["fan_speed_path"]], "paired",
                           default_unit="%", padding_minutes=30),
         "smps": SourceSpec([SHARED_PATHS["smps_path"]], "smps", default_unit="cm^-3"),
     }
-    sources["ltof"] = SourceSpec([LTOF_PROCESSED_PATH], "ltof_processed",
+    sources["ltof"] = SourceSpec([LTOF_PROCESSED_PATH, LTOF_SA_PATH], "ltof_processed",
                                  default_unit="molecules/cm3")
     if run.get("high_res_trace_paths"):
         sources["ptr_high"] = SourceSpec(run["high_res_trace_paths"], "trace_stream", default_unit="pptv")
