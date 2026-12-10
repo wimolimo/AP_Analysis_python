@@ -18,11 +18,14 @@ from cloud18_ap_analysis.temp_dependence import (calculate_interval_means, _styl
 from cloud18_ap_analysis.stages import load_stages
 from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
-from cloud18_ap_analysis.units import (convert_channel_concentration,
-                                      AVOGADRO_CONSTANT, GAS_CONSTANT)
+from cloud18_ap_analysis.units import AVOGADRO_CONSTANT, GAS_CONSTANT
+from .sa_wall_loss import FAN_CHANNEL, fan_speed_at, sa_wall_loss_rate
 
-def _align(channel, times, max_interpolation_gap_s):
-    """Reuse resample, with an additional configurable finite-data gap limit."""
+
+_TRACE_MAX_GAP_S = 1800.0
+
+def _align_trace_temperature(channel, times):
+    """Interpolate temperature for plotting, respecting gaps in finite data."""
     out = resample(channel, times)
     finite = np.isfinite(channel.time) & np.isfinite(channel.values)
     measured = np.sort(np.asarray(channel.time)[finite])
@@ -30,21 +33,22 @@ def _align(channel, times, max_interpolation_gap_s):
         return out
     right = np.searchsorted(measured, times, side="left").clip(0, len(measured) - 1)
     left = (right - 1).clip(0, len(measured) - 1)
-    gap = ((measured[right] - measured[left] > max_interpolation_gap_s * 1000)
+    gap = ((measured[right] - measured[left] > _TRACE_MAX_GAP_S * 1000)
            & (times > measured[left]) & (times < measured[right]))
     out.values[gap] = np.nan
     return out
 
 
-def _read_channel(run, instrument, name):
+def _read_channel(run, instrument, name, *, full_run=False):
     source = run["sources"][instrument]
     catalog = prepared_channel_info(source)
     if name not in catalog:
         raise KeyError(f"{run['run_id']}: missing {instrument}:{name}")
-    return load_data(source, run["time_range"], channels=[name])[name], catalog[name]["unit"]
+    window = None if full_run else run["time_range"]
+    return load_data(source, window, channels=[name])[name], catalog[name]["unit"]
 
 
-def _native_trace_frame(channels, *, pressure_pa, max_interpolation_gap_s):
+def _native_trace_frame(channels, *, pressure_pa):
     """Build full-run traces on each channel's own finite sample timestamps.
 
     Concentrations are never interpolated. Only temperature is aligned to the
@@ -58,7 +62,7 @@ def _native_trace_frame(channels, *, pressure_pa, max_interpolation_gap_s):
         if name == "temperature_c" or unit == "molecules/cm3":
             values = np.asarray(channel.values, dtype=float)
         else:
-            temp = _align(temperature, channel.time, max_interpolation_gap_s)
+            temp = _align_trace_temperature(temperature, channel.time)
             fraction = {"ppt": 1e-12, "pptv": 1e-12, "ppb": 1e-9, "ppbv": 1e-9}[unit]
             values = channel.values * fraction * pressure_pa / (
                 GAS_CONSTANT * (temp.values + 273.15)) * 1e-6 * AVOGADRO_CONSTANT
@@ -67,7 +71,7 @@ def _native_trace_frame(channels, *, pressure_pa, max_interpolation_gap_s):
             channel.time[finite], unit="ms"), name=name).groupby(level=0).mean().sort_index()
         # Connect actual samples, but never draw across a long missing period.
         gaps = np.flatnonzero((trace.index[1:] - trace.index[:-1])
-                              > pd.Timedelta(seconds=max_interpolation_gap_s))
+                              > pd.Timedelta(seconds=_TRACE_MAX_GAP_S))
         if gaps.size:
             breaks = trace.index[gaps] + (trace.index[gaps + 1] - trace.index[gaps]) / 2
             trace = trace.reindex(trace.index.union(breaks))
@@ -78,15 +82,13 @@ def _native_trace_frame(channels, *, pressure_pa, max_interpolation_gap_s):
     return frame
 
 
-def _separate_interval_budget(run, channels, *, pressure_pa, wall_lifetime_s,
-                              dilution_rate_s, production_yield_max,
-                              max_interpolation_gap_s):
+def _interval_budget(run, channels, *, pressure_pa, wall_loss_rate, fan,
+                     dilution_rate_s, production_yield_max):
     """Average native samples independently, then convert and calculate rates.
 
     All finite concentration samples, including zeros and negatives, contribute
     to the means. Missing timestamps are not reconstructed.
     Derived-rate SEMs are NaN because uncertainties are not propagated.
-    Returned traces span the full run at native concentration timestamps.
     """
     tables = {}
     ranges = run["important_time_ranges"]
@@ -121,7 +123,30 @@ def _separate_interval_budget(run, channels, *, pressure_pa, wall_lifetime_s,
         means[name] *= factor
         means[f"{name}_sem"] *= factor
     means["P_max"] = production_yield_max * 1.4e-15 * np.exp(-833.0 / temp_k) * means["AP"] * means["O3"]
-    means["wall_loss"] = means["R"] / wall_lifetime_s
+    if wall_loss_rate is not None:
+        means["wall_loss"] = means["R"] * wall_loss_rate
+        means["wall_loss_rate"] = wall_loss_rate
+    else:
+        radical = channels["R"][0]
+        speeds = fan_speed_at(fan, radical.time)
+        times = pd.to_datetime(radical.time, unit="ms")
+        finite = np.isfinite(radical.values)
+        radical_unit = channels["R"][1]
+        wall_losses, wall_rates = [], []
+        for i, (start, stop) in enumerate(ranges):
+            selected = (times >= start) & (times <= stop) & finite
+            rates = sa_wall_loss_rate(speeds[selected], temp_k.iloc[i], pressure_pa)
+            if rates.size and np.isfinite(rates).all():
+                values = radical.values[selected]
+                if radical_unit != "molecules/cm3":
+                    values = values * fractions[radical_unit] * air.iloc[i]
+                wall_losses.append(np.mean(rates * values))
+                wall_rates.append(rates.mean())
+            else:
+                wall_losses.append(np.nan)
+                wall_rates.append(np.nan)
+        means["wall_loss"] = wall_losses
+        means["wall_loss_rate"] = wall_rates
     means["dilution_loss"] = dilution_rate_s * means["R"]
     means["HO2_loss"] = 2.91e-13 * np.exp(1300.0 / temp_k) * (1 - np.exp(-0.245 * 10)) * means["HO2"] * means["R"]
     means["known_loss"] = means["wall_loss"] + means["dilution_loss"] + means["HO2_loss"]
@@ -131,17 +156,15 @@ def _separate_interval_budget(run, channels, *, pressure_pa, wall_lifetime_s,
         means[f"{name}_sem"] = np.nan
         means[f"{name}_n_points"] = counts
     means["input_n_points_min"] = counts
-    frame = _native_trace_frame(channels, pressure_pa=pressure_pa,
-                                max_interpolation_gap_s=max_interpolation_gap_s)
-    return means, frame
+    return means
 
 
 def calculate_loss_budget(
-    run, *, pressure_pa=97000.0, wall_lifetime_s=480.0,
+    run, *, pressure_pa=97000.0, wall_loss_rate=None,
     dilution_rate_s=2e-4, production_yield_max=1.0,
     radical_channel="C10H15O4.NH3H+", temperature_channel="TE_Calib_3",
-    ozone_channel="o3", max_interpolation_gap_s=1800.0,
-    return_timeseries=False, average_separately=False,
+    ozone_channel="o3",
+    return_timeseries=False,
 ):
     """Return interval means, component losses, and conditional bounds.
 
@@ -149,94 +172,50 @@ def calculate_loss_budget(
     samples, including zeros and negatives, are retained for every channel.
     Missing/nonfinite values are skipped. Intervals with nonpositive mean R
     are still averaged and reported, but excluded from fits.
-    average_separately=False (default) aligns samples to radical timestamps,
-    calculates instantaneous rates, then averages. Interpolation cannot bridge
-    gaps beyond max_interpolation_gap_s.
-    True averages each instrument's native samples over the same UTC intervals,
-    converts concentrations using mean temperature, then calculates rates from
-    those means. No interpolation is used for interval calculations. Each input
-    needs at least two valid samples; derived-rate SEMs are not propagated.
-    Returned traces in this mode contain full-run input concentrations on each
-    channel's native timestamps rather than derived rates. Only temperature is
-    interpolated for trace unit conversion; interval calculations use mean T.
+    Each instrument's native samples are averaged independently within each
+    interval. Concentrations are converted using mean temperature, and rates
+    are calculated from those means. By default, the wall term averages the
+    product of each radical sample and its fan-dependent rate evaluated at
+    the interval mean temperature, using the SA calibration as a proxy.
+    A fixed wall_loss_rate in s^-1 overrides that model. Each input needs two valid
+    samples for fitting. Derived-rate SEMs are not propagated.
+    Optional traces span the full run on native concentration timestamps,
+    with temperature interpolated for trace unit conversion.
     """
-    if not all(np.isfinite(v) for v in (pressure_pa, wall_lifetime_s,
-            dilution_rate_s, production_yield_max, max_interpolation_gap_s)):
+    if not all(np.isfinite(v) for v in (pressure_pa, dilution_rate_s, production_yield_max)):
         raise ValueError("Settings must be finite")
-    if wall_lifetime_s <= 0 or pressure_pa <= 0 or dilution_rate_s < 0 or not 0 <= production_yield_max <= 1:
+    if wall_loss_rate is not None and (not np.isfinite(wall_loss_rate) or wall_loss_rate < 0):
+        raise ValueError("Wall-loss rate coefficient must be nonnegative and finite")
+    if pressure_pa <= 0 or dilution_rate_s < 0 or not 0 <= production_yield_max <= 1:
         raise ValueError("Invalid physical settings")
-    if not 0 < max_interpolation_gap_s <= 1800:
-        raise ValueError("Gap must be in (0, 1800] seconds")
     temperature, unit = _read_channel(run, "temperature", temperature_channel)
     if unit != "degC":
         raise ValueError(f"Expected degC for {temperature_channel}, got {unit}")
     radical, radical_unit = _read_channel(run, "ptr", radical_channel)
-    if average_separately:
-        channels = dict(R=(radical, radical_unit),
-                        temperature_c=(temperature, unit),
-                        AP=_read_channel(run, "vocus", "AP"),
-                        O3=_read_channel(run, "ozone", ozone_channel),
-                        HO2=_read_channel(run, "horus", "HO2_ppt"))
-        means, frame = _separate_interval_budget(
-            run, channels, pressure_pa=pressure_pa, wall_lifetime_s=wall_lifetime_s,
-            dilution_rate_s=dilution_rate_s, production_yield_max=production_yield_max,
-            max_interpolation_gap_s=max_interpolation_gap_s)
-    else:
-        times = radical.time
-        temp = _align(temperature, times, max_interpolation_gap_s)
-        temp_k = temp.values + 273.15
-        if np.any(np.isfinite(temp_k) & (temp_k <= 0)):
-            raise ValueError("Nonpositive absolute temperature")
-
-        def concentration(channel, source_unit):
-            # Align first so every conversion and rate uses the same measured T.
-            channel = _align(channel, times, max_interpolation_gap_s)
-            if source_unit == "molecules/cm3":
-                return channel.values
-            return convert_channel_concentration(
-                channel, source_unit, "molecules/cm3", temperature_c=temp,
-                pressure_pa=pressure_pa).values
-
-        r = concentration(radical, radical_unit)
-        ap_channel, ap_unit = _read_channel(run, "vocus", "AP")
-        ap = concentration(ap_channel, ap_unit)
-        ap_pptv = _align(convert_channel_concentration(
-            ap_channel, ap_unit, "pptv"), times, max_interpolation_gap_s).values
-        ozone = concentration(*_read_channel(run, "ozone", ozone_channel))
-        ho2 = concentration(*_read_channel(run, "horus", "HO2_ppt"))
-        # Retain finite values of either sign for every concentration channel.
-        valid = (np.isfinite(r) & np.isfinite(ap)
-                 & np.isfinite(ozone) & np.isfinite(ho2)
-                 & np.isfinite(temp_k))
-        k_ap_o3 = 1.4e-15 * np.exp(-833.0 / temp_k)
-        k_ro2_ho2 = 2.91e-13 * np.exp(1300.0 / temp_k) * (1 - np.exp(-0.245 * 10))
-        production = production_yield_max * k_ap_o3 * ap * ozone
-        wall = r / wall_lifetime_s
-        dilution = dilution_rate_s * r
-        ho2_loss = k_ro2_ho2 * ho2 * r
-        known = wall + dilution + ho2_loss
-        quantities = dict(R=r, AP_pptv=ap_pptv, AP=ap, O3=ozone, HO2=ho2, temperature_c=temp.values,
-                          P_max=production, wall_loss=wall, dilution_loss=dilution,
-                          HO2_loss=ho2_loss, known_loss=known, residual=production-known)
-        frame = pd.DataFrame({name: np.where(valid, values, np.nan)
-                              for name, values in quantities.items()})
-        frame.insert(0, "Time", pd.to_datetime(times, unit="ms"))
-        means = calculate_interval_means(frame, list(quantities), "Time",
-                                         run["important_time_ranges"])
+    channels = dict(R=(radical, radical_unit),
+                    temperature_c=(temperature, unit),
+                    AP=_read_channel(run, "vocus", "AP"),
+                    O3=_read_channel(run, "ozone", ozone_channel),
+                    HO2=_read_channel(run, "horus", "HO2_ppt"))
+    fan = (_read_channel(run, "fan", FAN_CHANNEL, full_run=True)[0]
+           if wall_loss_rate is None else None)
+    means = _interval_budget(
+        run, channels, pressure_pa=pressure_pa, wall_loss_rate=wall_loss_rate,
+        fan=fan, dilution_rate_s=dilution_rate_s, production_yield_max=production_yield_max)
     means["status"] = np.select(
-        [means.get("input_n_points_min", means["R_n_points"]) < 2, means["R"] <= 0,
+        [means["input_n_points_min"] < 2, means["R"] <= 0, means["wall_loss"].isna(),
          means["residual"] < 0],
-        ["insufficient_data", "nonpositive_mean_R", "negative_budget"], default="ok")
+        ["insufficient_data", "nonpositive_mean_R", "missing_wall_loss", "negative_budget"],
+        default="ok")
     means.insert(0, "run_id", run["run_id"])
     means.insert(1, "temperature", run["temperature"])
     means["nominal_temperature_c"] = run["plot_temperature_c"]
     means["production_yield_max"] = production_yield_max
-    means["wall_lifetime_s"] = wall_lifetime_s
     means["dilution_rate_s-1"] = dilution_rate_s
     means["pressure_pa"] = pressure_pa
-    means["average_separately"] = average_separately
-    means["max_interpolation_gap_s"] = max_interpolation_gap_s
-    return (means, frame) if return_timeseries else means
+    if return_timeseries:
+        return means, _native_trace_frame(channels, pressure_pa=pressure_pa)
+    return means
 
 
 def fit_loss_budget(means, *, fit_intercept=False):
@@ -352,12 +331,12 @@ def plot_loss_budget(means, *, production_yield_max=1.0, label_intervals=False,
 
 
 def loss_budget(
-    temperature_runs, *, pressure_pa=97000.0, wall_lifetime_s=480.0,
+    temperature_runs, *, pressure_pa=97000.0, wall_loss_rate=None,
     dilution_rate_s=2e-4, production_yield_max=1.0,
     radical_channel="C10H15O4.NH3H+", temperature_channel="TE_Calib_3",
-    ozone_channel="o3", max_interpolation_gap_s=1800.0,
+    ozone_channel="o3",
     label_intervals=False, color_by_ap=False, overlay=False,
-    fit_intercept=False, combine_runs=None, average_separately=False,
+    fit_intercept=False, combine_runs=None,
     show=True, interactive=True, smoothing_time_traces=None,
     stages="type", fan_speed=True, trace_yscale="linear",
     savepath=None, trace_savepath=None, lambda_temperature_savepath=None,
@@ -366,20 +345,17 @@ def loss_budget(
     """Return traces, means, fits, loss figure/axis, and lambda(T) figure/axis.
 
     show accepts True, False, 'traces', 'loss_kinetics', 'k_loss(T)', or a list.
-    Saving is independent of show. combine_runs uses the same explicit mapping
+    Saving is independent of show. Save paths support {radical_channel}
+    with the .NH3H+ suffix removed. trace_savepath also supports {run_id}.
+    combine_runs uses the same explicit mapping
     as temp_dep; None keeps runs separate. fit_intercept=True fits an offset.
     interactive=False suppresses all windows. Each nominal temperature gets
     an unweighted fit; explicit combine_runs groups pool measurements. Only fitted
     temperature slopes are calculated and printed, never interval y/x ratios.
     Trace tags and loss-point tags share the same interval numbering.
-    average_separately=True averages native measurements independently over each
-    interval, then converts using mean temperature and calculates rates. False
-    (default) averages instantaneous rates after alignment to radical timestamps.
-    Both modes retain finite zero and negative samples for every concentration
-    channel when averaging; only missing/nonfinite samples are skipped.
-    Time traces plot each concentration at its own timestamps over the full run,
-    independently of average_separately. Only temperature is interpolated for
-    trace unit conversion. See calculate_loss_budget for sample counts.
+    Budget rates use native measurements averaged independently in each
+    interval. Time traces plot concentrations at their native timestamps.
+    Temperature interpolation is used for trace unit conversion.
     """
     available = {"traces", "loss_kinetics", "k_loss(T)"}
     if isinstance(show, bool):
@@ -395,37 +371,30 @@ def loss_budget(
     runs = _prepare_run_groups(list(temperature_runs), combine_runs)
     if not runs:
         raise ValueError("temperature_runs must not be empty")
+    radical_path_name = radical_channel.removesuffix(".NH3H+")
     traces, tables = [], []
     for run in runs:
-        means, frame = calculate_loss_budget(
-            run, pressure_pa=pressure_pa, wall_lifetime_s=wall_lifetime_s,
+        trace_path = (str(trace_savepath).replace("{run_id}", run["run_id"])
+                      .replace("{radical_channel}", radical_path_name)
+                      if trace_savepath is not None else None)
+        plot_trace = "traces" in selected or trace_path is not None
+        budget = calculate_loss_budget(
+            run, pressure_pa=pressure_pa, wall_loss_rate=wall_loss_rate,
             dilution_rate_s=dilution_rate_s, production_yield_max=production_yield_max,
             radical_channel=radical_channel, temperature_channel=temperature_channel,
-            ozone_channel=ozone_channel, max_interpolation_gap_s=max_interpolation_gap_s,
-            return_timeseries=True,
-            average_separately=average_separately)
+            ozone_channel=ozone_channel, return_timeseries=plot_trace)
+        means, frame = budget if plot_trace else (budget, None)
         means["run_label"] = run["temperature"]
         means["temperature"] = run["fit_group"]
         means["interval_label"] = [
             (rf"$t^{{{run['combined_run_number']}}}_{{{i}}}$" if run["pooled"]
              else rf"$t_{{{i}}}$") for i in means["range_index"]]
         tables.append(means)
-        trace_path = (str(trace_savepath).format(run_id=run["run_id"])
-                      if trace_savepath is not None else None)
-        if "traces" in selected or trace_path is not None:
+        if plot_trace:
             if stages is not None:
                 load_stages(run["stages_path"])
             fans = (load_data(run["fan_speed_path"], run["time_range"],
                               channels=["Fan_BOT_Speed"]) if fan_speed else None)
-            if "sample_times" not in frame.attrs:
-                channels = dict(
-                    R=_read_channel(run, "ptr", radical_channel),
-                    temperature_c=_read_channel(run, "temperature", temperature_channel),
-                    AP=_read_channel(run, "vocus", "AP"),
-                    O3=_read_channel(run, "ozone", ozone_channel),
-                    HO2=_read_channel(run, "horus", "HO2_ppt"))
-                frame = _native_trace_frame(channels, pressure_pa=pressure_pa,
-                                           max_interpolation_gap_s=max_interpolation_gap_s)
             trace_frame = frame.rename(columns={"R": radical_channel})
             trace_frame.attrs["sample_times"] = {
                 radical_channel if name == "R" else name: times
@@ -450,11 +419,11 @@ def loss_budget(
         print("Intervals with insufficient data or nonpositive mean R excluded; negative budgets retained. Fits are not strict pointwise bounds.")
     for output, table in [(fit_savepath, regression_results), (table_savepath, means)]:
         if output is not None:
-            path = Path(output)
+            path = Path(str(output).replace("{radical_channel}", radical_path_name))
             path.parent.mkdir(parents=True, exist_ok=True)
             table.to_csv(path, index=False)
     if savepath is not None:
-        path = Path(savepath)
+        path = Path(str(savepath).replace("{radical_channel}", radical_path_name))
         path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(path, dpi=cfg.PAPER_SAVE_DPI, bbox_inches="tight")
     if interactive and "loss_kinetics" in selected:
@@ -481,7 +450,7 @@ def loss_budget(
         _style_axis(lambda_ax)
         lambda_fig.tight_layout()
         if lambda_temperature_savepath is not None:
-            path = Path(lambda_temperature_savepath)
+            path = Path(str(lambda_temperature_savepath).replace("{radical_channel}", radical_path_name))
             path.parent.mkdir(parents=True, exist_ok=True)
             lambda_fig.savefig(path, dpi=cfg.PAPER_SAVE_DPI, bbox_inches="tight")
         if interactive and "k_loss(T)" in selected:
