@@ -217,6 +217,23 @@ def load_processed_ltof(filepath, time_range=None):
                     for name in frame.columns[1:]})
 
 
+def load_ltof_sa(filepath, time_range=None):
+    """Read the preliminary LToF sulfuric acid export on the UTC clock."""
+    columns = ["date", "SA_monomer", "SA_total"]
+    with Path(filepath).open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if line.split() == columns:
+                break
+        else:
+            raise ValueError(f"Missing LToF sulfuric acid column header in {filepath}")
+        frame = pd.read_csv(stream, sep=r"\s+", header=None, names=columns)
+    times = _timestamps_to_unix_ms(frame["date"])
+    mask = np.isfinite(times) & _range_mask(times, time_range)
+    return Dataset({name: Channel(name, times[mask],
+                    pd.to_numeric(frame.loc[mask, name], errors="coerce").to_numpy(dtype=float))
+                    for name in columns[1:]})
+
+
 def _load_normal_format(filepath, time_range=None):
     df = pd.read_csv(filepath)
     channels = {}
