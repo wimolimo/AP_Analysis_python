@@ -6,7 +6,7 @@ from cloud18_ap_analysis.runs import RUNS, SHARED_PATHS, source_specs, compositi
 
 
 # Play-button settings. Set RUN_IDS = list(RUNS) to prepare all runs.
-RUN_IDS = ["m25", "m10", "m50_2"]
+RUN_IDS = ["m50_1", "m25", "m10", "m50_2"]
 OVERWRITE = True  # Rebuild the prepared run to include newly added instruments.
 
 
