@@ -45,9 +45,14 @@ def plot_time_traces(
     adduct_preferences=None,
     source_units=None,
     high_res: bool | None = None,
+    number_density_yscale: str = "log",
+    channel_offsets: dict[str, dict[str, float]] | None = None,
 ):
     """
     Plot time traces of selected compounds.
+
+    For grouped compounds, channel_offsets maps instrument and resolved
+    channel names to additive offsets in the original channel units.
 
     Parameters
     ----------
@@ -60,6 +65,7 @@ def plot_time_traces(
         Channel names, or {instrument: [neutral formula or full channel name]}.
         For grouped selection, trace_path is a mapping of instrument to source.
         Two different units share a panel with separate y axes (cps on the right).
+        A native pptv/ppbv/molecules/cm3 overlay uses independent scales.
         stacked=True gives one panel per signal.
 
     adduct_preferences
@@ -109,6 +115,10 @@ def plot_time_traces(
         None chooses log for molecules/cm3 and linear for native mixing ratios.
         Explicit "log" or "linear" overrides this. Log displays positive values only.
 
+    number_density_yscale
+        Right-axis scale for the native pptv/ppbv/molecules/cm3 overlay.
+        Both mixing-ratio axes use ``yscale``.
+
     fan_speed_path
         Optional fan-speed CSV file (same format as run_plotting). Load
         Fan_BOT_Speed for time_range and shade periods below 50 percent gray.
@@ -157,12 +167,15 @@ def plot_time_traces(
         return _plot_instruments(
             trace_path, compounds, time_range, adduct_preferences or {}, source_units or {},
             concentration_unit, temperature_path, temperature_channel, temperature_c, pressure_pa,
-            stacked, ylabel, stages_path, fan_speed_path,
+            stacked, ylabel, stages_path, fan_speed_path, number_density_yscale,
+            channel_offsets or {},
             dict(xlims=time_range, ylims=ylims, yscale=concentration_yscale(concentration_unit, yscale),
                  smoothing=smoothing, stages=stages, important_time_ranges=important_time_ranges,
                  label_intervals=label_intervals, savepath=savepath, interactive=interactive),
         )
 
+    if channel_offsets:
+        raise ValueError("channel_offsets requires grouped compounds")
     # Load only the requested time period
     data = load_data(trace_path, time_range, channels=compounds)
 
@@ -224,7 +237,8 @@ def plot_time_traces(
 
 def _plot_instruments(sources, requests, time_range, preferences, source_units,
                       target_unit, temperature_path, temperature_channel, temperature_c,
-                      pressure_pa, stacked, ylabel, stages_path, fan_speed_path, options):
+                      pressure_pa, stacked, ylabel, stages_path, fan_speed_path,
+                      number_density_yscale, channel_offsets, options):
     if not isinstance(sources, dict):
         raise TypeError("Grouped compounds require trace_path=run['sources']")
     selected = []
@@ -262,6 +276,14 @@ def _plot_instruments(sources, requests, time_range, preferences, source_units,
     groups = {}
     for instrument, source, names, units in selected:
         data = load_data(source, time_range, channels=names)
+        offsets = channel_offsets.get(instrument, {})
+        applied_offsets = {name: offsets[name] for name in names if offsets.get(name, 0) != 0}
+        if applied_offsets:
+            channels = dict(data.channels)
+            for name, offset in applied_offsets.items():
+                ch = data[name]
+                channels[name] = Channel(name, ch.time, ch.values + offset)
+            data = Dataset(channels)
         if target_unit != "native":
             data = convert_dataset_concentrations(data,
                                                  {name: unit for name, unit in units.items()
@@ -270,6 +292,8 @@ def _plot_instruments(sources, requests, time_range, preferences, source_units,
         for name in names:
             label = f"{instrument.upper()} · {name}"
             print(f"Selected {label}")
+            if name in applied_offsets:
+                label += f" ({applied_offsets[name]:+g} {units[name]})"
             unit = units[name] if target_unit == "native" else target_unit
             group = (unit, label) if stacked else (unit,)
             ch = data[name]
@@ -278,19 +302,36 @@ def _plot_instruments(sources, requests, time_range, preferences, source_units,
         load_stages(stages_path)
     options["fan_speed_data"] = (load_data(fan_speed_path, time_range, channels=["Fan_BOT_Speed"])
                                   if fan_speed_path is not None else None)
+    quantities = {"cps": "Signal", "unknown": "Signal", "s^-1": "Rate coefficient",
+                  "mlpm": "Flow rate"}
+    if not stacked and set(groups) == {("pptv",), ("ppbv",), ("molecules/cm3",)}:
+        mixing = groups[("pptv",)]
+        ppbv = groups[("ppbv",)]
+        density = groups[("molecules/cm3",)]
+        mixing_ratio_yscale = options["yscale"]
+        options["yscale"] = [(mixing_ratio_yscale, number_density_yscale)]
+        if options["ylims"] is not None:
+            options["ylims"] = [options["ylims"]]
+        return _plot_trace_data(
+            [Dataset(mixing | ppbv | density)], channels=[(list(mixing), list(density))],
+            ylabels=[(ylabel or "Concentration [pptv]",
+                      ylabel or f"Concentration [{concentration_label('molecules/cm3')}]")],
+            outer_left_yaxis=(list(ppbv), ylabel or "Concentration [ppbv]", mixing_ratio_yscale),
+            **options,
+        )
     if not stacked and len(groups) == 2:
-        # Keep concentration left and count rate right regardless of input order.
-        keys = sorted(groups, key=lambda key: key[0] == "cps")
+        # Keep concentration left and count rate or flow right.
+        keys = sorted(groups, key=lambda key: key[0] in {"cps", "mlpm"})
         left, right = [list(groups[key]) for key in keys]
         combined = Dataset({name: channel for key in keys
                             for name, channel in groups[key].items()})
-        axis_labels = [ylabel or ("Signal" if key[0] in {"cps", "unknown"} else "Concentration")
+        axis_labels = [ylabel or quantities.get(key[0], "Concentration")
                        + " [" + concentration_label(target_unit, key[0]) + "]" for key in keys]
         # The existing multi-dataset plotter supports a dual-axis channel tuple.
         return _plot_trace_data([combined], channels=[(left, right)],
                          ylabels=[tuple(axis_labels)], **options)
     panels = [Dataset(channels) for channels in groups.values()]
-    labels = [ylabel or ("Signal" if key[0] in {"cps", "unknown"} else "Concentration")
+    labels = [ylabel or quantities.get(key[0], "Concentration")
               + " [" + concentration_label(target_unit, key[0]) + "]" for key in groups]
     if len(panels) == 1:
         return _plot_trace_data(panels[0], channels=list(panels[0].channels), ylabels=labels[0], **options)
