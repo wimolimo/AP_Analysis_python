@@ -27,6 +27,8 @@ def resolve_channel(request, available, preferences=()):
             return request
         raise KeyError(f"Channel {request!r} not found")
     key = formula_key(request)
+    if key is None and request in available:
+        return request
     candidates = [name for name in available
                   if key is not None and formula_key(name.split(".", 1)[0]) == key]
     if len(candidates) == 1:
