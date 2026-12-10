@@ -2,12 +2,12 @@ import numpy as np
 from .models import Channel
 
 
-def resample(ch: Channel, new_times):
+def resample(ch: Channel, new_times, *, max_gap_s=30 * 60):
     """Linearly interpolate a channel onto ``new_times``.
 
     Values outside the original time range or strictly inside gaps longer
-    than 30 minutes between finite measurements are NaN. Measured endpoints
-    are retained, and gaps of exactly 30 minutes can be interpolated.
+    than max_gap_s between finite measurements are NaN. Measured endpoints
+    are retained. Set max_gap_s=None to interpolate across all interior gaps.
     """
     new_times = np.asarray(new_times, dtype=float)
     order = np.argsort(ch.time)
@@ -25,10 +25,11 @@ def resample(ch: Channel, new_times):
         values[outside] = np.nan
         # Channel timestamps are milliseconds. Check the surrounding finite
         # samples, so missing values cannot hide a long measurement gap.
-        right = np.searchsorted(x, new_times, side="left")
-        left = np.clip(right - 1, 0, len(x) - 1)
-        right = np.clip(right, 0, len(x) - 1)
-        long_gap = ((x[right] - x[left] > 30 * 60 * 1000)
-                    & (new_times > x[left]) & (new_times < x[right]))
-        values[long_gap] = np.nan
+        if max_gap_s is not None:
+            right = np.searchsorted(x, new_times, side="left")
+            left = np.clip(right - 1, 0, len(x) - 1)
+            right = np.clip(right, 0, len(x) - 1)
+            long_gap = ((x[right] - x[left] > max_gap_s * 1000)
+                        & (new_times > x[left]) & (new_times < x[right]))
+            values[long_gap] = np.nan
     return Channel(ch.name, new_times, values)
