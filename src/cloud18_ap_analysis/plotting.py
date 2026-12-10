@@ -13,6 +13,7 @@ import matplotlib.dates as mdates
 from matplotlib.transforms import Bbox
 from matplotlib.colors import ListedColormap, LogNorm#
 import matplotlib.patches as mpatches
+import matplotlib.patheffects as path_effects
 import itertools
 
 from .models import Channel, Dataset, SMPSData
@@ -582,7 +583,7 @@ def _prepare_smps_for_plot(smps):
     return time_num, diameters, conc_masked, norm
 
 def _plot_smps_on_axis(fig, ax, smps, ylabel=None, cbar_label=None,
-                       xlims=None, ylims=None):
+                       xlims=None, ylims=None, cax=None):
     time_num, diameters, conc, norm = _prepare_smps_for_plot(smps)
 
     ax.set_ylabel(ylabel or "Diameter [nm]")
@@ -615,16 +616,17 @@ def _plot_smps_on_axis(fig, ax, smps, ylabel=None, cbar_label=None,
 
     # Keep every shared time axis in the same GridSpec column. Position only
     # the colorbar outside the SMPS panel; never shrink that panel separately.
-    cax = fig.add_axes(ax.get_position().bounds)
-    cax.set_subplotspec(ax.get_subplotspec())
+    if cax is None:
+        cax = fig.add_axes(ax.get_position().bounds)
+        cax.set_subplotspec(ax.get_subplotspec())
 
-    def colorbar_position(colorbar_ax, renderer):
-        panel = ax.get_position()
-        figure_width = fig.get_size_inches()[0]
-        return Bbox.from_bounds(panel.x1 + 0.06 / figure_width, panel.y0,
-                                0.18 / figure_width, panel.height)
+        def colorbar_position(colorbar_ax, renderer):
+            panel = ax.get_position()
+            figure_width = fig.get_size_inches()[0]
+            return Bbox.from_bounds(panel.x1 + 0.06 / figure_width, panel.y0,
+                                    0.18 / figure_width, panel.height)
 
-    cax.set_axes_locator(colorbar_position)
+        cax.set_axes_locator(colorbar_position)
     cbar = fig.colorbar(mesh, cax=cax)
     cbar.set_label(cbar_label or "dN/dlogDp [cm⁻³]")
 
@@ -781,7 +783,8 @@ def plot_channel(ch, ylabel=None, title=None, savepath=None, interactive=False,
 def plot_data(data_or_path, channels=None, stacked=False, savepath=None,
               interactive=False, xlims=None, ylims=None, ylabels=None,
               smoothing=None, stages=None, fan_speed_data=None, yscale="log",
-                  important_time_ranges=None, label_intervals=False):
+                  important_time_ranges=None, label_intervals=False, outer_left_yaxis=None,
+                  smps_overlay=None):
     """Plot on UTC axes. important_time_ranges optionally shades datetime pairs.
 
     label_intervals=True adds t_i tags in input order. None/[] disables intervals.
@@ -796,6 +799,8 @@ def plot_data(data_or_path, channels=None, stacked=False, savepath=None,
             ylabels=ylabels, smoothing=smoothing, stages=stages,
             fan_speed_data=fan_speed_data, yscale=yscale,
             important_time_ranges=important_time_ranges, label_intervals=label_intervals,
+            outer_left_yaxis=outer_left_yaxis,
+            smps_overlay=smps_overlay,
         )
     data = load_data(data_or_path) if isinstance(data_or_path, (str, Path)) else data_or_path
 
@@ -813,6 +818,7 @@ def plot_data(data_or_path, channels=None, stacked=False, savepath=None,
             fan_speed_data=fan_speed_data,
             yscale=yscale,
             important_time_ranges=important_time_ranges, label_intervals=label_intervals,
+            smps_overlay=smps_overlay,
         )
 
     selected = _resolve_channels(data, channels)
@@ -849,12 +855,17 @@ def plot_all(filepath, stacked=False, savepath=None, interactive=False,
 def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
                   xlims=None, ylims=None, ylabels=None, smoothing=None,
                   stages=None, fan_speed_data=None, yscale="log",
-                  important_time_ranges=None, label_intervals=False):
+                  important_time_ranges=None, label_intervals=False, outer_left_yaxis=None,
+                  smps_overlay=None):
     """Plot multiple Dataset and/or SMPSData objects in stacked panels.
 
     Normal Dataset panels become line plots. ``yscale`` can be one scale
-    string for all panels or a list of scales (one per dataset). Both axes
-    of a dual-axis panel use its scale; SMPS diameters always use log.
+    string for all panels or a list with one entry per dataset. An entry can
+    be a (left, right) tuple. SMPS diameters always use log.
+    ``outer_left_yaxis`` optionally adds an independent axis to the first
+    line panel as (channels, label, scale).
+    ``smps_overlay`` optionally adds line traces to SMPS panels as
+    (channels, label) on an independent logarithmic rate axis.
 
     SMPSData panels become particle-size heatmaps using:
         SMPSData.time
@@ -888,19 +899,25 @@ def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
     else:
         specs = [channels] * n
 
-    fig, axes = plt.subplots(
-        n, 1,
-        figsize=(PAPER_UNSTACKED_SIZE[0], 2 * n),
-        sharex=True,
-        squeeze=False,
-        constrained_layout=True,
-    )
-    axes = axes[:, 0]
+    fig = plt.figure(figsize=(PAPER_UNSTACKED_SIZE[0], 2 * n), constrained_layout=True)
+    if smps_overlay is not None and any(_is_smps_data(data) for data in resolved):
+        # A separate layout column reserves space for the colorbar and its
+        # labels while keeping all time panels aligned during window resizing.
+        grid = fig.add_gridspec(n, 2, width_ratios=(1, 0.018), wspace=0.02)
+    else:
+        grid = fig.add_gridspec(n, 1)
+    axes = [fig.add_subplot(grid[i, 0]) for i in range(n)]
+    for ax in axes[1:]:
+        ax.sharex(axes[0])
+    for ax in axes[:-1]:
+        ax.tick_params(labelbottom=False)
 
     for i, (data, spec) in enumerate(zip(resolved, specs)):
         ax = axes[i]
         panel_scale = panel_scales[i]
-        _style_axis(ax, yscale=panel_scale)
+        left_scale, right_scale = ((panel_scale, panel_scale) if isinstance(panel_scale, str)
+                                   else panel_scale)
+        _style_axis(ax, yscale=left_scale)
 
         if i == n - 1:
             ax.set_xlabel("Time (UTC)")
@@ -922,6 +939,7 @@ def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
 
         # ── SMPS heatmap panel ─────────────────────────────────────
         if _is_smps_data(data):
+            cax = fig.add_subplot(grid[i, 1]) if grid.ncols == 2 else None
             _plot_smps_on_axis(
                 fig,
                 ax,
@@ -930,7 +948,25 @@ def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
                 cbar_label=right_ylabel or "dN/dlogDp [cm⁻³]",
                 xlims=xlims,
                 ylims=panel_ylims,
+                cax=cax,
             )
+            if cax is not None and not cax.has_data():
+                cax.remove()
+
+            if smps_overlay is not None:
+                traces, label = smps_overlay
+                rate_ax = ax.twinx()
+                rate_ax.set_yscale("log", nonpositive="mask")
+                for side in ("top", "bottom", "left"):
+                    rate_ax.spines[side].set_visible(False)
+                rate_ax.grid(False)
+                rate_ax.set_ylabel(label)
+                colors = list(itertools.islice(itertools.cycle(("#55ebff", "#d1a8ffa0")), len(traces)))
+                entries = _plot_on_axis(rate_ax, traces, colors)
+                for line, _ in entries:
+                    line.set_path_effects([path_effects.withStroke(linewidth=2.5, foreground="#222222")])
+                _apply_ylims(rate_ax, None, traces, xlims)
+                rate_ax.legend(loc="upper left", facecolor="#222222", labelcolor="white", framealpha=1)
 
             if stages is not None:
                 _draw_stages(ax, stages, xlims, print_details=(i == n - 1))
@@ -965,7 +1001,7 @@ def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
                 _plot_on_axis(ax, left, colors)
 
                 ax2 = ax.twinx()
-                _style_axis(ax2, yscale=panel_scale)
+                _style_axis(ax2, yscale=right_scale)
                 # Only the primary (left) axis supplies grid lines.
                 ax2.grid(False, which="both", axis="both")
                 ax2.spines["right"].set_visible(True)
@@ -1006,6 +1042,23 @@ def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
 
             _apply_ylims(ax, panel_ylims, selected, xlims)
 
+        if i == 0 and outer_left_yaxis is not None:
+            outer_channels, outer_label, outer_scale = outer_left_yaxis
+            outer = ax.twinx()
+            _style_axis(outer, yscale=outer_scale)
+            outer.grid(False, which="both", axis="both")
+            outer.spines["left"].set_position(("outward", 62))
+            outer.spines["left"].set_visible(True)
+            outer.spines["right"].set_visible(False)
+            outer.yaxis.tick_left()
+            outer.yaxis.set_label_position("left")
+            outer.set_ylabel(outer_label)
+            traces = _maybe_smooth(_resolve_channels(data, outer_channels), smoothing)
+            _plot_on_axis(outer, traces, _get_next_colors(len(traces)))
+            _apply_ylims(outer, None, traces, xlims)
+            if traces:
+                outer.legend(loc="lower left")
+
         if stages is not None:
             _draw_stages(ax, stages, xlims, print_details=(i == n - 1))
 
@@ -1013,6 +1066,18 @@ def plot_datasets(datasets, channels=None, savepath=None, interactive=False,
         if any(p.get_gid() in {"fan-strip", "fan-shading"} for p in ax.patches):
             _add_fan_legend(ax, loc="upper left")
             break
+
+    if _WINDOW_KIND.get() == "time_traces":
+        # Twin axes draw as separate layers. Draw legends at figure level,
+        # where they can sit above every axis while keeping their axes anchors.
+        legend_zorder = max(ax.get_zorder() for ax in fig.axes) + 1
+        for ax in fig.axes:
+            legend = ax.get_legend()
+            if legend is not None:
+                legend.remove()
+                legend.set_zorder(legend_zorder)
+                legend.get_frame().set_alpha(1)
+                fig.add_artist(legend)
 
     if smoothing is not None:
         tag = _smoothing_label(smoothing)
