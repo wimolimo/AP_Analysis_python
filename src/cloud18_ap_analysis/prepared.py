@@ -1,7 +1,7 @@
 """Compressed, versioned run files with independent instrument time axes.
 
-No interpolation, smoothing, unit conversion or precision reduction is done
-during preparation. A PreparedSource can be passed to the existing loaders.
+Measured channels are stored as loaded. Derived channels have their own
+instrument group. A PreparedSource can be passed to the existing loaders.
 """
 from __future__ import annotations
 
@@ -16,7 +16,19 @@ import tempfile
 import numpy as np
 import pandas as pd
 
+from .cs_calculation import condensation_sink_traces
 from .models import Channel, Dataset, SMPSData
+from .oh_from_sa import (DILUTION_RATE_S, OH_FROM_SA_CU_CIMS_CHANNEL,
+                         OH_FROM_SA_MFCS_CHANNEL, SO2_CHANNEL, oh_from_sa_trace)
+from .so2_from_mfcs import SO2_FROM_MFCS_CHANNEL, load_so2_mfcs, so2_from_mfcs_trace
+from .sa_wall_loss import (FAN_CHANNEL, REFERENCE_COEFFICIENT_ERRORS,
+                           REFERENCE_COEFFICIENTS, REFERENCE_PRESSURE_PA,
+                           REFERENCE_TEMPERATURE_K, TEMPERATURE_CHANNEL,
+                           WALL_LOSS_CHANNEL, sa_wall_loss_trace)
+
+_CALCULATED_INPUTS = {"ltof": "SA_monomer", "fan": FAN_CHANNEL,
+                      "temperature": TEMPERATURE_CHANNEL}
+_OH_INPUT = {"so2": SO2_CHANNEL}
 
 SCHEMA_VERSION = 1
 PREPARED_DIR = Path(__file__).resolve().parents[2] / "output" / "prepared"
@@ -53,7 +65,7 @@ class SourceSpec:
     """Explicit input format and units for one instrument.
 
     Supported formats: trace, trace_stream, ltof_processed, paired, custom, ap,
-    smps. trace_stream prepares large CSVs with bounded memory. Unknown units stay
+    smps, so2_mfcs. trace_stream prepares large CSVs with bounded memory. Unknown units stay
     explicitly 'unknown'; add channel overrides before using them in calculations.
     Later files win at identical timestamps within each channel.
     """
@@ -254,10 +266,10 @@ def _fingerprint(path):
 def _load_source(spec, time_range):
     from .loading import (load_trace_format, _load_normal_format, _load_custom_format,
                           _load_ap_format, load_smps_format, _report_trace_overlaps,
-                          load_processed_ltof)
+                          load_processed_ltof, load_ltof_sa)
     readers = dict(trace=load_trace_format, paired=_load_normal_format,
                    ap=_load_ap_format, smps=load_smps_format,
-                   ltof_processed=load_processed_ltof)
+                   ltof_processed=load_processed_ltof, so2_mfcs=load_so2_mfcs)
     if spec.format not in {*readers, "custom"}:
         raise ValueError(f"Unknown source format {spec.format!r}")
     datasets = []
@@ -266,6 +278,8 @@ def _load_source(spec, time_range):
             with Path(path).open(encoding="utf-8", errors="replace") as stream:
                 first_line = stream.readline()
             data = _load_custom_format(Path(path), first_line, time_range)
+        elif spec.format == "ltof_processed" and Path(path).suffix.lower() == ".txt":
+            data = load_ltof_sa(path, time_range=time_range)
         else:
             data = readers[spec.format](path, time_range=time_range)
         datasets.append(data)
@@ -275,7 +289,7 @@ def _load_source(spec, time_range):
         if len(datasets) != 1:
             raise ValueError("Configure one merged SMPS file per source")
         return datasets[0], {}
-    if len(datasets) > 1:
+    if len(datasets) > 1 and spec.format != "ltof_processed":
         _report_trace_overlaps(spec.paths, [np.concatenate([ch.time for ch in d.channels.values()])
                                           if d.channels else np.array([]) for d in datasets])
     channels, duplicates = {}, {}
@@ -412,6 +426,63 @@ def _write_streamed_traces(group, spec, time_range, chunksize=10000):
         Path(staging_path).unlink(missing_ok=True)
 
 
+def _add_sa_calculations(group, inputs, start, stop, channels, units):
+    sa = inputs["ltof"]
+    in_run = (sa.time >= _ms(start)) & (sa.time <= _ms(stop))
+    sa = Channel(sa.name, sa.time[in_run], sa.values[in_run])
+    wall = sa_wall_loss_trace(sa.time, inputs["fan"], inputs["temperature"])
+    group.attrs["reference_temperature_k"] = REFERENCE_TEMPERATURE_K
+    group.attrs["pressure_pa"] = REFERENCE_PRESSURE_PA
+    group.attrs["reference_polynomial_coefficients"] = REFERENCE_COEFFICIENTS
+    group.attrs["reference_polynomial_coefficient_errors"] = REFERENCE_COEFFICIENT_ERRORS
+    channels[wall.name] = wall
+    units[WALL_LOSS_CHANNEL] = "s^-1"
+    so2_sources = {
+        OH_FROM_SA_CU_CIMS_CHANNEL: inputs.get("so2"),
+        OH_FROM_SA_MFCS_CHANNEL: channels.get(SO2_FROM_MFCS_CHANNEL),
+    }
+    for channel_name, so2 in so2_sources.items():
+        if so2 is None:
+            continue
+        oh = oh_from_sa_trace(sa, wall, so2, inputs["temperature"],
+                              pressure_pa=REFERENCE_PRESSURE_PA, channel_name=channel_name)
+        channels[oh.name] = oh
+        units[oh.name] = "pptv"
+    if any(so2 is not None for so2 in so2_sources.values()):
+        group.attrs["dilution_rate_s_inv"] = DILUTION_RATE_S
+        group.attrs["oh_so2_kinetics"] = "Sun et al. (2022), Table 2 Method 1, dry N2"
+
+
+def _add_cs_calculations(group, smps, temperature, start, stop, channels, units):
+    rows = _bounds(smps["time"], (start, stop))
+    # Use the same sorted, deduplicated scans stored in the SMPS group.
+    sinks = condensation_sink_traces(
+        smps["time"][rows], smps["diameters"][:], smps["values"][rows, :],
+        temperature, pressure_pa=REFERENCE_PRESSURE_PA,
+    )
+    for sink in sinks:
+        channels[sink.name] = sink
+        units[sink.name] = "s^-1"
+    group.attrs["cs_pressure_pa"] = REFERENCE_PRESSURE_PA
+    group.attrs["cs_mass_accommodation"] = 1.0
+
+
+def _write_calculated(instruments, inputs, start, stop):
+    group = instruments.create_group("calculated")
+    channels, units = {}, {}
+    if "so2_mfcs" in inputs:
+        so2 = so2_from_mfcs_trace(inputs["so2_mfcs"])
+        channels[so2.name] = so2
+        units[so2.name] = "pptv"
+    if _CALCULATED_INPUTS.keys() <= inputs.keys():
+        _add_sa_calculations(group, inputs, start, stop, channels, units)
+    if "smps" in instruments and "temperature" in inputs:
+        _add_cs_calculations(group, instruments["smps"], inputs["temperature"],
+                             start, stop, channels, units)
+    spec = SourceSpec([], "calculated", units=units)
+    return _write_instrument(group, Dataset(channels), spec, dict.fromkeys(channels, 0))
+
+
 def prepare_run(run_id, run, sources, stages_path, composition_paths=(),
                 directory=PREPARED_DIR, overwrite=False):
     """Store all configured source samples, independently of the plot range.
@@ -452,6 +523,7 @@ def prepare_run(run_id, run, sources, stages_path, composition_paths=(),
             store_json("provenance", fingerprints)
             instruments = file.create_group("instruments")
             reports = {}
+            inputs = {}
             for name, spec in sources.items():
                 group = instruments.create_group(name)
                 group.attrs["source_spec"] = _json(vars(spec))
@@ -460,7 +532,15 @@ def prepare_run(run_id, run, sources, stages_path, composition_paths=(),
                 else:
                     data, duplicates = _load_source(spec, None)
                     reports[name] = _write_instrument(group, data, spec, duplicates)
+                    channel = _CALCULATED_INPUTS.get(name) or _OH_INPUT.get(name)
+                    if channel is not None and channel in reports[name]:
+                        inputs[name] = data[channel]
+                    if name == "so2_mfcs":
+                        inputs[name] = data
                 print(f"Prepared {run_id}/{name}", flush=True)
+            has_cs_inputs = "smps" in instruments and "temperature" in inputs
+            if has_cs_inputs or "so2_mfcs" in inputs or _CALCULATED_INPUTS.keys() <= inputs.keys():
+                reports["calculated"] = _write_calculated(instruments, inputs, start, stop)
             # Store actual source coverage separately from the chosen plot range.
             bounds = []
             for group in instruments.values():
