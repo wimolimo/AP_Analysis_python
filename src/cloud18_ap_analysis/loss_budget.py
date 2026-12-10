@@ -20,6 +20,7 @@ from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
 from cloud18_ap_analysis.units import AVOGADRO_CONSTANT, GAS_CONSTANT
 from .sa_wall_loss import FAN_CHANNEL, fan_speed_at, sa_wall_loss_rate
+from .cs_calculation import CS_RO2_CHANNEL
 
 
 _TRACE_MAX_GAP_S = 1800.0
@@ -59,7 +60,7 @@ def _native_trace_frame(channels, *, pressure_pa):
     temperature = channels["temperature_c"][0]
     traces, sample_times = [], {}
     for name, (channel, unit) in channels.items():
-        if name == "temperature_c" or unit == "molecules/cm3":
+        if name == "temperature_c" or unit in {"molecules/cm3", "s^-1"}:
             values = np.asarray(channel.values, dtype=float)
         else:
             temp = _align_trace_temperature(temperature, channel.time)
@@ -95,6 +96,8 @@ def _interval_budget(run, channels, *, pressure_pa, wall_loss_rate, fan,
     for name, (channel, unit) in channels.items():
         values = np.asarray(channel.values, dtype=float).copy()
         values[~np.isfinite(values)] = np.nan
+        if name == "condensation_sink":
+            values[values < 0] = np.nan
         if name == "temperature_c" and np.any(values + 273.15 <= 0):
             raise ValueError("Nonpositive absolute temperature")
         frame = pd.DataFrame({"Time": pd.to_datetime(channel.time, unit="ms"), name: values})
@@ -149,10 +152,11 @@ def _interval_budget(run, channels, *, pressure_pa, wall_loss_rate, fan,
         means["wall_loss_rate"] = wall_rates
     means["dilution_loss"] = dilution_rate_s * means["R"]
     means["HO2_loss"] = 2.91e-13 * np.exp(1300.0 / temp_k) * (1 - np.exp(-0.245 * 10)) * means["HO2"] * means["R"]
-    means["known_loss"] = means["wall_loss"] + means["dilution_loss"] + means["HO2_loss"]
+    means["condensation_loss"] = means["R"] * means["condensation_sink"] if "condensation_sink" in channels else 0.0
+    means["known_loss"] = means["wall_loss"] + means["dilution_loss"] + means["HO2_loss"] + means["condensation_loss"]
     means["residual"] = means["P_max"] - means["known_loss"]
     counts = pd.concat([t[f"{name}_n_points"] for name, t in tables.items()], axis=1).min(axis=1)
-    for name in ("P_max", "wall_loss", "dilution_loss", "HO2_loss", "known_loss", "residual"):
+    for name in ("P_max", "wall_loss", "dilution_loss", "HO2_loss", "condensation_loss", "known_loss", "residual"):
         means[f"{name}_sem"] = np.nan
         means[f"{name}_n_points"] = counts
     means["input_n_points_min"] = counts
@@ -164,6 +168,7 @@ def calculate_loss_budget(
     dilution_rate_s=2e-4, production_yield_max=1.0,
     radical_channel="C10H15O4.NH3H+", temperature_channel="TE_Calib_3",
     ozone_channel="o3",
+    include_condensation_sink=True,
     return_timeseries=False,
 ):
     """Return interval means, component losses, and conditional bounds.
@@ -179,6 +184,8 @@ def calculate_loss_budget(
     the interval mean temperature, using the SA calibration as a proxy.
     A fixed wall_loss_rate in s^-1 overrides that model. Each input needs two valid
     samples for fitting. Derived-rate SEMs are not propagated.
+    By default the prepared C10H15O4 condensation sink (unit accommodation)
+    is used as a radical uptake proxy; disable with include_condensation_sink=False.
     Optional traces span the full run on native concentration timestamps,
     with temperature interpolated for trace unit conversion.
     """
@@ -197,6 +204,11 @@ def calculate_loss_budget(
                     AP=_read_channel(run, "vocus", "AP"),
                     O3=_read_channel(run, "ozone", ozone_channel),
                     HO2=_read_channel(run, "horus", "HO2_ppt"))
+    if include_condensation_sink:
+        cs, cs_unit = _read_channel(run, "calculated", CS_RO2_CHANNEL)
+        if cs_unit != "s^-1":
+            raise ValueError(f"Expected s^-1 for {CS_RO2_CHANNEL}, got {cs_unit}")
+        channels["condensation_sink"] = (cs, cs_unit)
     fan = (_read_channel(run, "fan", FAN_CHANNEL, full_run=True)[0]
            if wall_loss_rate is None else None)
     means = _interval_budget(
@@ -335,6 +347,7 @@ def loss_budget(
     dilution_rate_s=2e-4, production_yield_max=1.0,
     radical_channel="C10H15O4.NH3H+", temperature_channel="TE_Calib_3",
     ozone_channel="o3",
+    include_condensation_sink=True,
     label_intervals=False, color_by_ap=False, overlay=False,
     fit_intercept=False, combine_runs=None,
     show=True, interactive=True, smoothing_time_traces=None,
@@ -382,7 +395,8 @@ def loss_budget(
             run, pressure_pa=pressure_pa, wall_loss_rate=wall_loss_rate,
             dilution_rate_s=dilution_rate_s, production_yield_max=production_yield_max,
             radical_channel=radical_channel, temperature_channel=temperature_channel,
-            ozone_channel=ozone_channel, return_timeseries=plot_trace)
+            ozone_channel=ozone_channel, include_condensation_sink=include_condensation_sink,
+            return_timeseries=plot_trace)
         means, frame = budget if plot_trace else (budget, None)
         means["run_label"] = run["temperature"]
         means["temperature"] = run["fit_group"]
@@ -395,9 +409,10 @@ def loss_budget(
                 load_stages(run["stages_path"])
             fans = (load_data(run["fan_speed_path"], run["time_range"],
                               channels=["Fan_BOT_Speed"]) if fan_speed else None)
-            trace_frame = frame.rename(columns={"R": radical_channel})
+            trace_names = {"R": radical_channel, "condensation_sink": CS_RO2_CHANNEL}
+            trace_frame = frame.rename(columns=trace_names)
             trace_frame.attrs["sample_times"] = {
-                radical_channel if name == "R" else name: times
+                trace_names.get(name, name): times
                 for name, times in frame.attrs["sample_times"].items()}
             trace_fig, trace_axes = _plot_temperature_trace(
                 trace_frame, [radical_channel, "HO2", "AP", "O3"], "Time",
@@ -405,7 +420,8 @@ def loss_budget(
                 overlay=overlay, show=interactive and "traces" in selected,
                 savepath=trace_path, stages=stages, label_intervals=label_intervals,
                 concentration_unit="molecules/cm3", yscale=trace_yscale,
-                fan_speed_data=fans, smoothing_time_traces=smoothing_time_traces)
+                fan_speed_data=fans, smoothing_time_traces=smoothing_time_traces,
+                rate_compounds=[CS_RO2_CHANNEL] if include_condensation_sink else [])
             traces.append((run["run_id"], trace_fig, trace_axes))
     means = pd.concat(tables, ignore_index=True)
     regression_results = fit_loss_budget(means, fit_intercept=fit_intercept)
